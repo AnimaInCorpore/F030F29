@@ -1294,6 +1294,26 @@ accept `=`, `!`, `<`, `>` and `&&` (not `>=`/`<=`), and `(sym).l` reads memory;
 `m` takes no register arithmetic, but `savebin file a0 $size` dumps from a
 register. *(CMN `tools/capture-target-frame.py`, 2026-10-06.)*
 
+**Driving Hatari on Windows, where there is no control FIFO.** The MSYS2
+UCRT64 Hatari build has no Unix domain sockets, so neither `--cmd-fifo` nor
+`--control-socket` exists, and its readline debugger reads the Windows
+console, not a pipe (stdin `c` never arrives; winpty gives no output at all).
+What works is the breakpoint script: a `:trace :quiet :file cmd.ini`
+breakpoint on a once-a-frame routine re-reads `cmd.ini` on every hit. Write
+one job there and end it with `savebin cmd.ini <ROM address> 1` over a known
+constant byte (a space in EmuTOS at `$E004F6`): the job then runs exactly
+once, the overwritten file is its acknowledgement, and one job is one frame.
+Keys go in as raw IKBD bytes by setting `d0` and `pc` to the game's own
+`bsr process_scan`-style call, so the decode path is the real one. Arm with
+`--parse prg:arm.ini` (symbols are loaded by then; `TEXT` and symbol names
+are not valid at plain `--parse` time), take pictures from a second channel
+at the routine that publishes the screen (mid-frame, the shown buffer is not
+complete), and detect a clean exit with `--parse term:mark.ini`. Hatari takes
+no `symbol+offset` addresses and splits arguments at spaces: read a symbol's
+value once with `e` from the log, and keep file names free of spaces. Two
+sessions in one GEMDOS directory share its staged files and break each
+other. *(CMN `work/bot/fsession.py`, `menu_sweep.py`, 2026-10-19.)*
+
 ### Measure the misregistration of a frame pair before reading any code
 
 When a frame pair scores 88% the fraction says nothing about *what* is wrong.
@@ -2054,6 +2074,55 @@ load-bearing policies, so their names are known here:
   emitter carry-merge bug; that historical result is not a measurement of
   CT's current conservative liveness pass. Report game updates, interrupts,
   consumed inputs and published pictures separately from renderer throughput.
+- **Keep timer advancement separate from guarded input updates** (PG,
+  2026-10-27). The observed DOS timer/mouse callback increments its tick
+  before checking the mouse-state lock; a positive lock suppresses mouse
+  updates but not timekeeping. Capture both locked and unlocked boundaries
+  before adapting an interrupt to a frame loop. PG's masked sequential
+  callback-to-poll fixtures preserve this ordering but do not establish target
+  interrupt atomicity or asynchronous timing.
+- **A final lock value does not prove interrupt-safe lock updates** (PG,
+  2026-10-27). PG's DOS mouse sampler increments and decrements a 32-bit
+  little-endian lock around global reads. Controlled original calls and a
+  68000 fixture agree on the sampled data and final lock even at carry and
+  wrap values, but a multi-instruction bytewise target update can be observed
+  or interrupted mid-update. The boundary fixture does not establish the
+  intermediate value, atomicity or callback ordering. Keep that difference
+  Unproven until the target synchronization mechanism and concurrent path are
+  measured; a passing quiescent comparison is not permission to support it.
+- **Test input translation with live emulator events as well as fixtures**
+  (PG, 2026-10-26). A mock key reader proves the original polling control
+  flow but not target keyboard encoding. Wait for a target-side readiness
+  marker, send actual Hatari IKBD press/release events, then compare the
+  target return and relevant game state against the same DOS key witnesses.
+  PG's Space and Left cases exercised GEMDOS and the DOS-style zero-prefix
+  extended-key convention; they do not prove the remaining keymap, timing,
+  buffering or a connected game. Record both the input event and target/tool
+  identities, and distinguish fixture wait orchestration from game behavior.
+- **Validate a replay seam against actual target resource reads** (PG,
+  2026-10-26). A strict DOS-call replay adapter can establish request order
+  while still supplying fixture bytes; it does not prove the target reads its
+  files. Run the same bounded native chain through the target OS file adapter
+  on copied, hashed original resources, then change a byte in a separate
+  scratch copy and verify the comparison fails. PG's GEMDOS check did both
+  while retaining a one-stream logical handle and explicit path mapping; it
+  did not prove real boot, arbitrary I/O or physical hardware behavior.
+- **Audit Go-Explore returns separately from cell novelty** (PG, 2026-10-26).
+  A QEMU qcow2 overlay can retain named `savevm` checkpoints over an unchanged
+  raw source disk; archive the input timeline and restore every saved checkpoint,
+  including the last newly discovered cell. Compare stopped game-memory,
+  framebuffer and screenshot hashes against its saved observation before using
+  the return for exploration. A matching subset is a restore check, not proof of
+  complete machine equivalence; a quantized screenshot cell may split on cursor
+  movement or merge distinct states. Keep coarse cell counts distinct from
+  semantic coverage. PG later measured that keyboard/input polling advances the
+  game RNG: two observations in the same coarse image cell had different seed
+  values, so the image alone merged states with potentially different futures.
+  An exact RNG component prevents that particular merge but causes rapid cell
+  growth; retain a revisit policy and do not mistake cell count for coverage.
+  Replay the resulting timelines against the port before
+  claiming port testing. PG's eight-episode pilot checked three returns; the
+  Falcon route and deterministic timeline replay remained open.
 - **Trace the milestone route before generating sources.** Before creating or
   changing JavaScript or M68k source for a milestone, run the authoritative
   DOS path under QEMU execution tracing — the `dos/trace/` TCG plugin, or
@@ -2213,6 +2282,168 @@ load-bearing policies, so their names are known here:
   registers and memory writes, then narrow only at a proven consumer boundary.
   Evidence: PG `analysis/functions/sub_000484D8.md`, DOS/JS/native fixtures,
   2026-10-10. This does not close table producers or connected game flow.
+- **A dispatch wrapper can change the observable register contract.** PG's
+  `sub_000485BE` normalizes EBX to the layer byte on its direct path but
+  preserves full caller EBX on its indirect path. Its indirect byte reader
+  zero-extends EAX, unlike the pointer-bearing direct byte reader; a rejected
+  indirect element size also leaves EDX holding the wrapper's layer argument.
+  Recover argument preparation and complete return registers on each branch,
+  including rejected calls, before sharing a logical cell-reader helper.
+  Twenty-two fresh DOS witnesses match JS and native 68000 code; live indirect
+  table producers remain Unproven. Evidence: PG
+  `analysis/functions/sub_000485BE.md`, 2026-10-23.
+- **An old allocation extent is not a live game-owned payload.** PG frees a
+  624-byte temporary and reuses it for smaller lookup tables. A whole-extent
+  comparison then includes DOS allocator bookkeeping in the gaps, not just
+  game bytes. Retain allocation/free ordering and explicit ownership ranges;
+  exclude released allocator bytes only at the named CRT boundary and restore
+  comparison over every live requested payload. Never write copied heap
+  metadata into a semantic routine to make the old extent compare. PG's boot
+  producer fixtures check raw resource reads, allocation requests, table bytes
+  and full returns while recording 689 excluded bytes across two arenas.
+  Evidence: PG `analysis/table-initialization.md`, 2026-10-23. This does not
+  certify an unported allocator or connected boot.
+- **Check palette-index coverage when joining indexed screens to video output.**
+  PG connected a resource-rendered compositor to Videl using screen pixels and
+  palette observations from separate DOS captures. It checks every displayed
+  index against consistent simultaneous indexed/RGB captures, records unknown
+  entries separately, and independently encodes each planar frame. Register
+  readback validates supplied target palette values, not unobserved game colors
+  or identical palette timing across runs. Evidence: PG
+  `analysis/resource-compositor.md`, 2026-10-27.
+- **Join renderer and display captures only after checking their shared state.**
+  PG's compositor and present witnesses came from separate DOS runs. The test
+  checks complete back-buffer identity, each viewport/descriptor, call order
+  and intervening screen continuity before linking them. Four full screen
+  snapshots then constrain a target copy adapter. This validates that selected
+  cross-capture path, not unrelated state, cursor logic, interrupts or an
+  uninterrupted boot. Evidence: PG `analysis/resource-compositor.md`,
+  2026-10-27.
+- **Trace one residual pixel, then verify the whole draw.** PG watched a pixel
+  that differed after a resource draw, identified its row-copy caller, and
+  captured the full bitmap around that caller. The observed shape draw accounts
+  for all 258 differences, while its selected table and sprite bytes match a
+  shipped resource. A single watched pixel alone would not prove the rest.
+  Evidence: PG `analysis/resource-compositor.md`, 2026-10-27.
+- **Reduce captured images with a verified producer and explicit residual.**
+  PG compares a full resource-backed target draw with a DOS boundary from both
+  captured and cleared input. It then carries only the separately measured 258
+  later pixel differences into a compositor fixture. This narrows the seam but
+  does not identify those differences or establish continuous startup. Evidence:
+  PG `analysis/resource-compositor.md`, 2026-10-27.
+- **Trace the missing producer before porting a captured image.** PG captured
+  the complete destination bitmap at function entry, selected call boundaries
+  and the compositor entry; matching bytes moved the search to an earlier
+  caller. The entry stack frame links the later observation to that invocation.
+  Equal boundary images do not prove there were no intermediate writes or
+  effects on other buffers. Evidence: PG `analysis/resource-compositor.md`,
+  2026-10-27.
+- **Replace captured state selectively with target-produced state.** PG runs
+  target graphics startup in a scratch arena, copies selected generated records
+  into captured state and compares the resulting rendering with DOS. Native
+  pointers require explicit fixture conversions. This narrows captured inputs;
+  it does not prove the original startup order or an uninterrupted boot.
+  Evidence: PG `analysis/resource-compositor.md`, 2026-10-27.
+- **Replace captured shape windows with bounded file reads.** PG's compositor
+  snapshots included large fixed windows beyond several single-sprite file ends;
+  those extra bytes were neighboring runtime memory, not resource payload. The
+  target fixture verifies observed in-file bytes, reads each actual file through
+  GEMDOS, and compares the full captured destination while explicitly retaining
+  the present stub. A 4 MB emulator layout is still fixture-specific, not a
+  production allocator. Evidence: PG `analysis/resource-compositor.md`,
+  2026-10-27.
+- **Test active video and restoration as separate observable states.** PG's
+  selected Falcon viewport fixture checks the active Videl base, supplied
+  palette and planar bytes, then uses separate runs to verify XBIOS restores
+  the prior mode, physical/logical bases and palette. Screenshot-derived
+  palettes cover only observed indices; synthetic unused entries must not be
+  reported as recovered game colors. Evidence: PG
+  `analysis/viewport-present-adapter.md`, 2026-10-27.
+- **Bridge guest-endian viewport records before testing target display output.**
+  PG's target adapter reads DOS little-endian viewport/descriptor fields,
+  resolves a target virtual bitmap into physical backing, and constructs native
+  arguments for the already measured copy routine. Original driver rectangles
+  validate the chunky copy; a separate host planar encoding validates the
+  conversion on a synthetic background. Neither result proves game rendering,
+  palette setup or physical video output. Evidence: PG
+  `analysis/viewport-present-adapter.md`, 2026-10-27.
+- **An unchanged zero buffer is not a meaningful fill witness by itself.**
+  PG's real startup filled an already-zero bitmap with zero, so before/after
+  equality could not prove writes. Restored, interrupt-masked executions of the
+  unchanged DOS body on nonzero private pixels exposed interior, clipped and
+  empty behavior; the connected full bitmap was then checked separately. Keep
+  private experiments bounded, restore guest memory/registers and record the
+  distinction from connected execution. Evidence: PG
+  `analysis/functions/sub_00048174.md`, 2026-10-27.
+- **Keep large bitmap backing separate from small table pools.** PG's selected
+  555×426 bitmap exceeds its 64 KiB table arena. Its target fixture reserves a
+  separate physical buffer, maps a nonoverlapping logical pixel range to it,
+  and normalizes the captured DOS pointer when comparing the descriptor. A
+  target-only full-buffer clear and endpoint translation check do not establish
+  original heap contents or a production allocator. Evidence: PG
+  `analysis/functions/sub_0004772C.md`, 2026-10-27.
+- **Use sparse input trials to expose producers without claiming full boot.**
+  PG reduced a selected startup fixture to explicit captured slices, zeroed the
+  rest, and compared its DOS-derived outputs. Failed trials exposed geometry
+  data, country pointer state and a viewport index; loading the verified static
+  table and retaining the unresolved inputs restored the selected comparison.
+  Untouched output bytes and unrelated paths still need independent provenance;
+  passing a sparse fixture does not prove complete state or boot equivalence.
+  Evidence: PG `analysis/arena-allocator.md`, 2026-10-27.
+- **Test large captured-state reductions with preserved input boundaries.**
+  Clearing broad captured arena regions can expose a hidden live input even if
+  most bytes in those regions are unrelated. PG's first trial changed the RNG
+  result because its seed was inside a cleared region; retaining that four-byte
+  input restored the selected output comparison while removing thousands of
+  other captured bytes. Record the negative trial, frame boundaries and tested
+  output scope rather than claiming global initialization independence.
+  Evidence: PG `analysis/arena-allocator.md`, 2026-10-27.
+- **Remove every overlapping fixture overlay when replacing a captured input.**
+  A later sparse input span can silently restore bytes cleared in an earlier
+  full-arena capture. PG's executable-backed startup templates required clearing
+  every intersecting input span, then checking the final composed input and the
+  target-loaded bytes. When reading a larger executable window, copy only the
+  verified source slices so neighboring runtime state survives. Evidence: PG
+  `analysis/arena-allocator.md`, 2026-10-27.
+- **Fresh-boot replay must compare hidden state as well as the screen.** PG
+  replayed one archived Go-Explore timeline from a new DOS boot: both screen
+  and framebuffer hashes matched, while the random seed and object-state hashes
+  differed at the initial and destination checkpoints. Recorded wall-clock
+  input delays and snapshot-restore audits do not establish deterministic
+  fresh-boot replay. Capture both visible and future-relevant state, retain the
+  timing procedure and identify its first divergence before claiming replay.
+  Evidence: PG `analysis/go-explore.md`, 2026-10-27.
+- **Normalize observed pointers when replacing a captured allocator seam.**
+  A target allocator can independently produce storage while a host comparison
+  maps captured DOS live allocations and verified pointer fields into the target
+  layout. Preserve DOS-derived payload expectations and identify any target-only
+  metrics separately; pointer normalization is not byte-identical address proof.
+  Test reuse and error guards as target behavior, and leave production layout,
+  allocation lifetimes and DOS error equivalence open. Evidence: PG
+  `analysis/arena-allocator.md`, 2026-10-27.
+- **An immediate's LE target object selects the data source.** PG's table
+  initializer copies selectors through a fixup to object 1 offset 2708F, not
+  the same offset in its object-2 globals. The probe captures the relocated
+  source operand and matches its live bytes to the shipped code-object bytes.
+  Follow the fixup's object and offset before extracting a constant; code
+  objects may contain read-only data. Evidence: PG
+  `analysis/table-initialization.md`, 2026-10-23.
+- **An inline port keeps its containing DOS function identity.** PG's decoded
+  unit producer is a measured range of `sub_00037216`, not a new DOS function.
+  Its `_units` and `_unit_finalize` symbols are explicit implementation aliases
+  with original ranges and memory-output contracts. Retain inline volatile
+  registers as evidence without pretending a new target-call return preserves
+  the original fall-through ABI. The complete naming helper separately retains
+  virtual stack-pointer bits in EDX. Evidence: PG `analysis/unit-producers.md`,
+  2026-10-23; 45 naming, 32 finalizer and one complete unit-loop DOS witness.
+- **Private DOS experiments must suspend other probes' interfering hooks.**
+  PG's stream and unit collectors first shared a read-return breakpoint, then
+  string/read hooks interrupted private naming/finalizer calls. Place read-only
+  observations at distinct proven boundaries or dispatch a shared hit to every
+  owner before stepping; suspend and restore every interfering hook during
+  private experiments. Retain failed runs as failed captures and require a
+  fresh completed route after restoration. Evidence: PG
+  `work/probe_unit_producers.py`, `analysis/unit-producers.md`, 2026-10-23.
 - **A zero high dividend permits a narrower native divide.** A DOS
   `xor edx,edx; div` consumes a 32-bit unsigned dividend despite the instruction's
   EDX:EAX interface. On m68k, explicitly select the 32-bit quotient/remainder
